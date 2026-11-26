@@ -7,6 +7,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.time.OffsetDateTime;
 import java.util.stream.Collectors;
@@ -34,6 +35,18 @@ public class GlobalExceptionHandler {
         HttpStatus status = HttpStatus.resolve(e.getStatusCode().value());
         return build(status == null ? HttpStatus.INTERNAL_SERVER_ERROR : status,
                 e.getReason() == null ? e.getMessage() : e.getReason());
+    }
+
+    /**
+     * 静态资源或路径不存在（如浏览器自动请求的 /favicon.ico）。
+     *
+     * <p>这类请求属于客户端问题，返回 404 即可；若落到兜底处理会记成 ERROR 堆栈 + 500，
+     * 把正常 404 误报成服务异常。</p>
+     */
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ErrorResponse> handleNoResource(NoResourceFoundException e) {
+        log.debug("资源不存在：{}", e.getResourcePath());
+        return build(HttpStatus.NOT_FOUND, "资源不存在：" + e.getResourcePath());
     }
 
     @ExceptionHandler(Exception.class)
