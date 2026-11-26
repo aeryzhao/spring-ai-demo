@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: customer-service-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: customer_service
+      POSTGRES_USER: customer_service
+      POSTGRES_PASSWORD: customer_service_dev
+    ports:
+      - "55432:5432"
+    volumes:
+      - customer-service-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U customer_service -d customer_service"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  customer-service-pgdata:

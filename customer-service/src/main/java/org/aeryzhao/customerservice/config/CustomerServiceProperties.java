@@ -43,11 +43,6 @@ public record CustomerServiceProperties(
         return dataPath().resolve("knowledge");
     }
 
-    /** 向量索引缓存文件，删除后重启会自动重建。 */
-    public Path vectorStoreFile() {
-        return dataPath().resolve("vector-store.json");
-    }
-
     /**
      * 抓取参数。
      *

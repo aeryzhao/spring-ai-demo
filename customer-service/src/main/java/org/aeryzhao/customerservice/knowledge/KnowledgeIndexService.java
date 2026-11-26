@@ -5,32 +5,36 @@ import org.aeryzhao.customerservice.config.CustomerServiceProperties;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.vectorstore.SearchRequest;
-import org.springframework.ai.vectorstore.SimpleVectorStore;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Profiles;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-import java.io.File;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * 知识库索引与检索。
  *
  * <p>两种检索模式：</p>
  * <ul>
- *   <li>{@code VECTOR}：Ollama embedding + {@link SimpleVectorStore}（索引落盘为 data/vector-store.json，重启直接加载）</li>
- *   <li>{@code KEYWORD}：embedding 服务不可用时的兜底方案，中文按二元组 + 英文按词做覆盖度打分</li>
+ *   <li>{@code VECTOR}：Ollama embedding + PostgreSQL/pgvector，向量独立持久化</li>
+ *   <li>{@code KEYWORD}：embedding 或向量数据库不可用时的兜底方案，中文按二元组 + 英文按词做覆盖度打分</li>
  * </ul>
  */
 @Slf4j
@@ -48,7 +52,7 @@ public class KnowledgeIndexService {
      * @param vectorStore 向量库（向量检索用，EMPTY/KEYWORD 时为 null）
      * @param builtAt   构建时间
      */
-    public record IndexState(Mode mode, List<ChunkRecord> chunks, SimpleVectorStore vectorStore, Instant builtAt) {
+    public record IndexState(Mode mode, List<ChunkRecord> chunks, VectorStore vectorStore, Instant builtAt) {
 
         static IndexState empty() {
             return new IndexState(Mode.EMPTY, List.of(), null, Instant.now());
@@ -62,16 +66,28 @@ public class KnowledgeIndexService {
     private final CustomerServiceProperties properties;
     private final KnowledgeStore knowledgeStore;
     private final EmbeddingModel embeddingModel;
+    private final VectorStore vectorStore;
+    private final JdbcTemplate jdbcTemplate;
+    private final String vectorTableName;
+    private final String embeddingModelName;
 
     private volatile IndexState state = IndexState.empty();
     private volatile String lastError;
 
     public KnowledgeIndexService(CustomerServiceProperties properties,
                                  KnowledgeStore knowledgeStore,
-                                 EmbeddingModel embeddingModel) {
+                                 EmbeddingModel embeddingModel,
+                                 VectorStore vectorStore,
+                                 JdbcTemplate jdbcTemplate,
+                                 @Value("${spring.ai.vectorstore.pgvector.table-name:vector_store}") String vectorTableName,
+                                 @Value("${spring.ai.ollama.embedding.model}") String embeddingModelName) {
         this.properties = properties;
         this.knowledgeStore = knowledgeStore;
         this.embeddingModel = embeddingModel;
+        this.vectorStore = vectorStore;
+        this.jdbcTemplate = jdbcTemplate;
+        this.vectorTableName = vectorTableName;
+        this.embeddingModelName = embeddingModelName;
     }
 
     /** 应用启动后在虚拟线程里建索引，避免阻塞 Web 启动（embedding 服务不可用时自动降级）。 */
@@ -98,68 +114,120 @@ public class KnowledgeIndexService {
             return state;
         }
 
-        List<ChunkRecord> chunks = new ArrayList<>();
-        for (KnowledgeDocument document : documents) {
-            List<String> pieces = DocumentChunker.split(document.content(), properties.chunkSize(), properties.chunkOverlap());
-            for (int i = 0; i < pieces.size(); i++) {
-                chunks.add(new ChunkRecord(
-                        document.id() + "#" + i,
-                        document.id(),
-                        document.title(),
-                        document.category(),
-                        document.source(),
-                        pieces.get(i)));
-            }
+        List<ChunkRecord> chunks = chunkDocuments(documents);
+        String fingerprint = indexFingerprint(chunks);
+        if (!force && indexIsCurrent(fingerprint, chunks.size())) {
+            state = new IndexState(Mode.VECTOR, List.copyOf(chunks), vectorStore, Instant.now());
+            lastError = null;
+            log.info("pgvector 索引已是最新：{} 篇文档 / {} 个片段，用时 {} ms",
+                    documents.size(), chunks.size(), System.currentTimeMillis() - start);
+            return state;
         }
 
-        Path storeFile = properties.vectorStoreFile();
-        if (!force && Files.exists(storeFile)) {
-            try {
-                SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel).build();
-                store.load(storeFile.toFile());
-                state = new IndexState(Mode.VECTOR, List.copyOf(chunks), store, Instant.now());
-                lastError = null;
-                log.info("已从 {} 加载向量索引：{} 篇文档 / {} 个片段，用时 {} ms",
-                        storeFile.getFileName(), documents.size(), chunks.size(), System.currentTimeMillis() - start);
-                return state;
-            } catch (Exception e) {
-                log.warn("加载向量索引缓存失败，将重建：{}", e.getMessage());
-            }
-        }
-
-        SimpleVectorStore store = tryBuildVectorStore(chunks, storeFile);
-        Mode mode = store != null ? Mode.VECTOR : Mode.KEYWORD;
-        state = new IndexState(mode, List.copyOf(chunks), store, Instant.now());
+        boolean built = tryBuildVectorStore(chunks, fingerprint);
+        Mode mode = built ? Mode.VECTOR : Mode.KEYWORD;
+        state = new IndexState(mode, List.copyOf(chunks), built ? vectorStore : null, Instant.now());
         log.info("知识库索引完成：{} 篇文档 / {} 个片段，模式 {}，用时 {} ms",
                 documents.size(), chunks.size(), mode, System.currentTimeMillis() - start);
         return state;
     }
 
-    private SimpleVectorStore tryBuildVectorStore(List<ChunkRecord> chunks, Path storeFile) {
+    static List<ChunkRecord> chunkDocuments(List<KnowledgeDocument> documents, int chunkSize, int chunkOverlap) {
+        List<ChunkRecord> chunks = new ArrayList<>();
+        for (KnowledgeDocument document : documents) {
+            List<String> pieces = DocumentChunker.split(document.content(), chunkSize, chunkOverlap);
+            for (int i = 0; i < pieces.size(); i++) {
+                chunks.add(new ChunkRecord(document.id() + "#" + i, document.id(), document.title(),
+                        document.category(), document.source(), pieces.get(i)));
+            }
+        }
+        return chunks;
+    }
+
+    private List<ChunkRecord> chunkDocuments(List<KnowledgeDocument> documents) {
+        return chunkDocuments(documents, properties.chunkSize(), properties.chunkOverlap());
+    }
+
+    private boolean tryBuildVectorStore(List<ChunkRecord> chunks, String fingerprint) {
         try {
-            // 先探活一次，避免把几十个片段全部失败一遍
+            // 先探活一次，避免把几十个片段全部失败一遍。
             embeddingModel.embed("知识库健康检查");
-            SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel).build();
-            List<Document> documents = chunks.stream()
-                    .map(chunk -> Document.builder()
-                            .text(chunk.text())
-                            .metadata(Map.of(
-                                    "chunkId", chunk.chunkId(),
-                                    "docId", chunk.docId(),
-                                    "title", chunk.title(),
-                                    "category", chunk.category(),
-                                    "source", chunk.source()))
-                            .build())
-                    .toList();
-            store.add(documents);
-            Files.createDirectories(storeFile.getParent());
-            store.save(storeFile.toFile());
+            List<Document> documents = chunks.stream().map(this::toDocument).toList();
+            // 新索引完整写入后才更新指纹；失败时不会把半成品标记为最新。
+            jdbcTemplate.update("DELETE FROM " + vectorTableName);
+            vectorStore.add(documents);
+            saveIndexFingerprint(fingerprint);
             lastError = null;
-            return store;
+            return true;
         } catch (Exception e) {
-            lastError = "embedding 服务不可用，已降级为关键词检索：" + e.getMessage();
+            lastError = "向量索引不可用，已降级为关键词检索：" + e.getMessage();
             log.warn(lastError);
-            return null;
+            return false;
+        }
+    }
+
+    private Document toDocument(ChunkRecord chunk) {
+        return Document.builder()
+                // chunkId 是稳定的业务键；转换成 UUID 以满足 pgvector 主键类型。
+                .id(UUID.nameUUIDFromBytes(chunk.chunkId().getBytes(StandardCharsets.UTF_8)).toString())
+                .text(embeddingText(chunk))
+                .metadata(Map.of(
+                        "chunkId", chunk.chunkId(),
+                        "docId", chunk.docId(),
+                        "title", chunk.title(),
+                        "category", chunk.category(),
+                        "source", chunk.source(),
+                        "rawText", chunk.text()))
+                .build();
+    }
+
+    private static String embeddingText(ChunkRecord chunk) {
+        return "标题：" + chunk.title() + "\n分类：" + chunk.category() + "\n正文：\n" + chunk.text();
+    }
+
+    private boolean indexIsCurrent(String fingerprint, int expectedChunks) {
+        try {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM " + vectorTableName, Integer.class);
+            return fingerprint.equals(loadIndexFingerprint()) && count != null && count == expectedChunks;
+        } catch (Exception e) {
+            log.info("尚无可用 pgvector 索引，将开始构建：{}", e.getMessage());
+            return false;
+        }
+    }
+
+    private String loadIndexFingerprint() {
+        jdbcTemplate.update("""
+                CREATE TABLE IF NOT EXISTS customer_service_index_state (
+                    id INTEGER PRIMARY KEY,
+                    fingerprint VARCHAR(64) NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """);
+        return jdbcTemplate.query("SELECT fingerprint FROM customer_service_index_state WHERE id = 1",
+                rs -> rs.next() ? rs.getString(1) : null);
+    }
+
+    private void saveIndexFingerprint(String fingerprint) {
+        jdbcTemplate.update("""
+                INSERT INTO customer_service_index_state (id, fingerprint) VALUES (1, ?)
+                ON CONFLICT (id) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, updated_at = NOW()
+                """, fingerprint);
+    }
+
+    private String indexFingerprint(List<ChunkRecord> chunks) {
+        StringBuilder content = new StringBuilder(embeddingModelName)
+                .append('|').append(properties.chunkSize())
+                .append('|').append(properties.chunkOverlap());
+        chunks.forEach(chunk -> content.append('|').append(chunk.chunkId()).append('|')
+                .append(chunk.title()).append('|').append(chunk.category()).append('|')
+                .append(chunk.source()).append('|').append(chunk.text()));
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(content.toString().getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JDK 不支持 SHA-256", e);
         }
     }
 
@@ -198,7 +266,7 @@ public class KnowledgeIndexService {
                     asString(metadata.get("title")),
                     asString(metadata.get("category")),
                     asString(metadata.get("source")),
-                    document.getText(),
+                    metadata.containsKey("rawText") ? asString(metadata.get("rawText")) : document.getText(),
                     document.getScore() == null ? 0d : document.getScore()));
         }
         return results;
@@ -316,16 +384,11 @@ public class KnowledgeIndexService {
         stats.put("builtAt", current.builtAt().toString());
         stats.put("dataDir", properties.dataPath().toString());
         stats.put("knowledgeDir", properties.knowledgePath().toString());
-        stats.put("vectorStoreFile", properties.vectorStoreFile().toString());
+        stats.put("vectorStore", "PostgreSQL/pgvector");
+        stats.put("vectorTable", vectorTableName);
         if (lastError != null) {
             stats.put("lastError", lastError);
         }
         return stats;
-    }
-
-    /** 向量索引缓存文件是否存在。 */
-    public boolean hasVectorCache() {
-        File file = properties.vectorStoreFile().toFile();
-        return file.isFile() && file.length() > 0;
     }
 }

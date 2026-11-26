@@ -8,6 +8,12 @@ spring:
   config:
     import: optional:file:../local-config.yaml,optional:file:./local-config.yaml
 
+  datasource:
+    url: ${pgvector.jdbc-url:jdbc:postgresql://localhost:55432/customer_service}
+    username: ${pgvector.username:customer_service}
+    password: ${pgvector.password:customer_service_dev}
+    driver-class-name: org.postgresql.Driver
+
   ai:
     model:
       chat: openai
@@ -19,6 +25,17 @@ spring:
       chat:
         model: ${deepseek.chat-model}
         temperature: 0.3
+
+    vectorstore:
+      pgvector:
+        initialize-schema: true
+        table-name: customer_service_knowledge
+        dimensions: 4096
+        distance-type: COSINE_DISTANCE
+        # qwen3-embedding 输出 4096 维，超过 pgvector HNSW 的 2000 维上限。
+        # 当前知识库只有几十个片段，精确最近邻检索足够快，召回也更稳定。
+        index-type: NONE
+        remove-existing-vector-store-table: false
 
     ollama:
       base-url: ${ollama.base-url:http://127.0.0.1:11434}
@@ -39,8 +56,9 @@ logging:
     org.aeryzhao.customerservice: INFO
 
 customer-service:
-  # 数据目录：knowledge/ 放抓取到的知识文档，vector-store.json 是向量索引缓存，
+  # 数据目录：knowledge/ 放抓取到的知识文档，
   # orders.json / logistics.json 是模拟业务数据，tickets.json 是运行期产生的工单。
+  # 知识向量独立存于 Docker PostgreSQL/pgvector，不再使用本地 JSON 向量缓存。
   # 相对路径会由 DataDirectoryResolver 定位：优先模块目录（customer-service/data），
   # 其次当前工作目录，其次工作目录下的 customer-service/data；启动日志会打印最终解析结果。
   # 也可以配置绝对路径强制指定。

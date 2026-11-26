@@ -8,6 +8,7 @@ import org.aeryzhao.customerservice.crawl.KnowledgeCrawler;
 import org.aeryzhao.customerservice.dto.KnowledgeDocView;
 import org.aeryzhao.customerservice.knowledge.KnowledgeDocument;
 import org.aeryzhao.customerservice.knowledge.KnowledgeIndexService;
+import org.aeryzhao.customerservice.knowledge.RetrievedChunk;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -47,6 +48,13 @@ public class KnowledgeController {
     @GetMapping("/stats")
     public Map<String, Object> stats() {
         return indexService.stats();
+    }
+
+    @Operation(summary = "检索调试", description = "只执行知识检索，不调用大模型，用于验证召回结果与来源")
+    @GetMapping("/search")
+    public List<RetrievedChunk> search(@RequestParam String query,
+                                       @RequestParam(value = "topK", defaultValue = "4") int topK) {
+        return indexService.search(query, Math.max(1, Math.min(topK, 20)));
     }
 
     @Operation(summary = "重新抓取并重建索引",

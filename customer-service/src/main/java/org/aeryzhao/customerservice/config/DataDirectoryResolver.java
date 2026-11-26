@@ -77,9 +77,9 @@ public final class DataDirectoryResolver {
         if (candidate == null || !Files.isDirectory(candidate)) {
             return false;
         }
+        // 向量已迁移到 PostgreSQL/pgvector，不再以本地 vector-store.json 作为识别信号。
         return Files.isDirectory(candidate.resolve("knowledge"))
-                || Files.exists(candidate.resolve("orders.json"))
-                || Files.exists(candidate.resolve("vector-store.json"));
+                || Files.exists(candidate.resolve("orders.json"));
     }
 
     /**

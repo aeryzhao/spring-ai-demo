@@ -15,8 +15,8 @@
 | --- | --- | --- |
 | 网页抓取入库 | [`KnowledgeCrawler`](src/main/java/org/aeryzhao/customerservice/crawl/KnowledgeCrawler.java:1) | Jsoup 抽取正文 → Markdown（带 front matter）落盘 `data/knowledge/*.md` |
 | 知识切块 | [`DocumentChunker`](src/main/java/org/aeryzhao/customerservice/knowledge/DocumentChunker.java:1) | 按段落装箱，块间保留重叠，避免答案被切断 |
-| 向量检索 | [`KnowledgeIndexService`](src/main/java/org/aeryzhao/customerservice/knowledge/KnowledgeIndexService.java:1) | `SimpleVectorStore` + Ollama `qwen3-embedding`，索引缓存到 `data/vector-store.json` |
-| 检索降级 | 同上 | Ollama 不可用时自动切到中文二元组关键词检索，功能不中断 |
+| 向量检索 | [`KnowledgeIndexService`](src/main/java/org/aeryzhao/customerservice/knowledge/KnowledgeIndexService.java:1) | Docker PostgreSQL + pgvector + Ollama `qwen3-embedding`，向量持久化到数据库 |
+| 检索降级 | 同上 | Ollama 或向量数据库不可用时自动切到中文二元组关键词检索，功能不中断 |
 | 客服应答 | [`CustomerServiceAgent`](src/main/java/org/aeryzhao/customerservice/service/CustomerServiceAgent.java:1) | 人设提示词 + 编号参考资料 + 工具 + 记忆；答案角标 `[1]` 对应引用来源 |
 | 业务工具 | [`CustomerServiceTools`](src/main/java/org/aeryzhao/customerservice/tool/CustomerServiceTools.java:1) | 订单/物流/售后资格/提交退货/转人工/查工单 |
 | 售后规则 | [`AfterSalePolicyService`](src/main/java/org/aeryzhao/customerservice/service/AfterSalePolicyService.java:1) | 把抓来的政策变成可执行判定：7 天无理由、15 天换货、特殊品类排除 |
@@ -88,8 +88,8 @@ ChatController
    ▼
 CustomerServiceAgent.prepare()
    ├── KnowledgeIndexService.search(question, topK)
-   │      ├── VECTOR：SimpleVectorStore(Ollama qwen3-embedding)  ← data/vector-store.json 缓存
-   │      └── KEYWORD：中文二元组覆盖度打分（Ollama 不可用时兜底）
+   │      ├── VECTOR：PostgreSQL/pgvector + Ollama qwen3-embedding（Docker 持久化）
+   │      └── KEYWORD：中文二元组覆盖度打分（Ollama/数据库不可用时兜底）
    └── 系统提示词 + 【参考资料】[1][2]… 拼装
    ▼
 ChatClient
@@ -106,7 +106,7 @@ ChatClient
 
 ## 4. 快速开始
 
-前置：JDK 21、Maven 3.9+、可用的 DeepSeek API Key、本机 Ollama（可选，装了才有向量检索）。
+前置：JDK 21、Maven 3.9+、Docker、可用的 DeepSeek API Key、本机 Ollama（可选，装了才有向量检索）。
 
 1. **配置模型**：项目根目录的 `local-config.yaml`（参见 `local-config.example.yaml`）
 
@@ -126,17 +126,37 @@ ChatClient
    ollama pull qwen3-embedding
    ```
 
-3. **启动服务**（默认 8098）：
+3. **启动 PostgreSQL + pgvector**：
+
+   ```bash
+   cd customer-service
+   docker compose up -d
+   docker compose ps
+   ```
+
+   数据库映射到宿主机 `55432`，本地开发账号/密码均为 `customer_service` / `customer_service_dev`。
+   数据保存在 Compose 命名卷中，容器重启不会丢失。首次启动应用时自动创建扩展和向量表。
+   需要修改连接时，可在不入库的 `local-config.yaml` 中配置：
+
+   ```yaml
+   pgvector:
+     jdbc-url: jdbc:postgresql://localhost:55432/customer_service
+     username: customer_service
+     password: customer_service_dev
+   ```
+
+4. **启动服务**（默认 8098）：
 
    ```bash
    mvn -pl customer-service spring-boot:run
    # 或在 IDE 里直接运行 CustomerServiceApplication
    ```
 
-   首次启动会在后台建索引（25 篇 → 48 片段，Ollama 约 90 秒），日志出现
-   `知识库索引完成：25 篇文档 / 48 个片段，模式 VECTOR` 即可。之后启动直接读缓存。
+   首次启动会在后台建索引（25 篇 → 48 片段），日志出现
+   `知识库索引完成：25 篇文档 / 48 个片段，模式 VECTOR` 即可。
+   数据库会保存知识内容、切块参数及 Embedding 模型的指纹；未变化时重启直接复用索引，不重复生成向量。
 
-4. **打开聊天页**：<http://localhost:8098/> ，或调试接口：<http://localhost:8098/swagger-ui/index.html>
+5. **打开聊天页**：<http://localhost:8098/> ，或调试接口：<http://localhost:8098/swagger-ui/index.html>
 
    页面右上角「接口」按钮会展开 REST 接口面板：左侧是接口清单（GET/POST + 路径 + 说明），
    点任意条目即发起真实调用，右侧显示状态码/耗时/格式化后的响应；面板里还会直接列出
@@ -159,7 +179,7 @@ ChatClient
 o.a.c.config.DataDirectoryResolver : 数据目录：/Users/xxx/spring-ai-demo/customer-service/data（工作目录：/Users/xxx/spring-ai-demo）
 ```
 
-`GET /api/knowledge/stats` 也会返回 `dataDir` / `knowledgeDir` / `vectorStoreFile` 三个绝对路径，排查路径问题看这里最快。
+`GET /api/knowledge/stats` 也会返回 `dataDir` / `knowledgeDir` / `vectorTable` 等路径与索引信息，排查配置问题看这里最快。
 
 ---
 
@@ -170,7 +190,8 @@ o.a.c.config.DataDirectoryResolver : 数据目录：/Users/xxx/spring-ai-demo/cu
 | POST | `/api/chat` | 同步问答，返回 `answer` / `sources` / `toolCalls` / `retrievalMode` |
 | GET | `/api/chat/stream?message=&sessionId=` | SSE 流式问答（`meta` → `token`* → `done`） |
 | GET | `/api/knowledge/documents` | 知识文档清单（不含正文） |
-| GET | `/api/knowledge/stats` | 检索模式、文档/片段数、索引时间 |
+| GET | `/api/knowledge/stats` | 检索模式、文档/片段数、索引时间、向量表 |
+| GET | `/api/knowledge/search?query=&topK=` | 只执行知识检索，不调用大模型，用于调试召回结果 |
 | POST | `/api/knowledge/crawl?force=` | 重新抓取并重建索引 |
 | POST | `/api/knowledge/reindex` | 只重建索引 |
 | GET | `/api/orders`、`/api/orders/{orderNo}` | 模拟订单查询 |
@@ -244,10 +265,11 @@ curl -s -X POST http://localhost:8098/api/chat \
 
 `KnowledgeIndexService` 有两种模式：
 
-- `VECTOR`：`SimpleVectorStore`（内存 + JSON 落盘），embedding 来自 Ollama，语义召回更好
-- `KEYWORD`： Ollama 没起/模型没拉时自动降级，中文按二元组、英文按词做覆盖度打分
+- `VECTOR`：Docker PostgreSQL/pgvector 持久化向量，embedding 来自 Ollama；标题和分类参与向量化，原始切片正文单独保存在元数据中
+- `KEYWORD`： Ollama 或数据库不可用时自动降级，中文按二元组、英文按词做覆盖度打分
 
 `GET /api/knowledge/stats` 会显示当前模式；发生降级时 `lastError` 给出原因。
+当前 `qwen3-embedding` 输出 4096 维，超过 pgvector HNSW 的 2000 维上限，因此使用 `NONE` 精确检索；现有 48 个片段无需近似索引。
 
 ### 7.4 SSE 事件协议
 
@@ -271,7 +293,7 @@ prompt、工具 schema、售后规则都不需要改。
 mvn -pl customer-service test
 ```
 
-16 个用例，均不依赖网络与大模型：
+20 个用例，均不依赖网络、数据库与大模型：
 
 - `DocumentChunkerTest`：切块长度、重叠、空文本
 - `KnowledgeStoreTest`：front matter 解析与兜底
@@ -286,7 +308,9 @@ mvn -pl customer-service test
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 启动日志告警「embedding 服务不可用，已降级为关键词检索」 | Ollama 没启动或没拉 `qwen3-embedding`；`ollama pull qwen3-embedding` 后调 `POST /api/knowledge/reindex` |
+| 启动告警「向量索引不可用，已降级为关键词检索」 | 先确认 `cd customer-service && docker compose up -d`，再检查 Ollama；恢复后调 `POST /api/knowledge/reindex` |
+| 数据库连接失败 | 检查容器 `docker compose ps`，默认 JDBC 地址为 `jdbc:postgresql://localhost:55432/customer_service` |
+| 更换 Embedding 模型后报错 | 新模型维度若不同，需要备份后重建向量表；不能只改模型名继续复用旧向量 |
 | `/api/knowledge/stats` 里 `documents=0` | `data/knowledge` 为空，先执行抓取 |
 | 启动告警「知识库目录不存在：…/spring-ai-demo/data/knowledge」 | 数据目录解析到了仓库根。已修复为自动定位模块目录；若仍出现，先看启动日志的「数据目录：」或 `GET /api/knowledge/stats` 的 `dataDir`，必要时用绝对路径配置 `customer-service.data-dir` |
 | 抓取报 `PKIX path building failed` | 目标站点证书链不在 JDK 信任库；把 `customer-service.crawl.lenient-tls` 设为 `true`（默认已开） |

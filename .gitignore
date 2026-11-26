@@ -36,3 +36,6 @@ build/
 
 # langchain4j 模块本地 Maven 缓存
 langchain4j/.m2-repo/
+
+# 验证构建时使用的临时 Maven 缓存
+.mvn-tmp/
