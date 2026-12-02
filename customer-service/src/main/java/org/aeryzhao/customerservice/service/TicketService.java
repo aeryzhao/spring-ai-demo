@@ -1,112 +1,81 @@
 package org.aeryzhao.customerservice.service;
 
-import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
-import org.aeryzhao.customerservice.config.CustomerServiceProperties;
 import org.aeryzhao.customerservice.model.Ticket;
+import org.aeryzhao.customerservice.repository.TicketRepository;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.ObjectMapper;
-
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 客服工单：模型通过工具调用创建售后申请 / 转人工工单，数据落盘到 data/tickets.json。
+ * 客服工单：模型通过工具调用创建售后申请 / 转人工工单，工单直接写入 PostgreSQL。
+ *
+ * <p>工单号形如 {@code TK202612020001}：日期 + 当日序号，序号由库内已有工单号推导，
+ * 并发下靠主键冲突重试保证不重复。</p>
  */
 @Slf4j
 @Service
 public class TicketService {
 
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
-    private static final AtomicInteger SEQ = new AtomicInteger();
+    private static final int MAX_ATTEMPTS = 20;
 
-    private final CustomerServiceProperties properties;
-    private final ObjectMapper objectMapper;
-    private final Map<String, Ticket> tickets = new ConcurrentHashMap<>();
+    private final TicketRepository ticketRepository;
 
-    public TicketService(CustomerServiceProperties properties, ObjectMapper objectMapper) {
-        this.properties = properties;
-        this.objectMapper = objectMapper;
-    }
-
-    @PostConstruct
-    void load() {
-        Path file = dataFile();
-        if (!Files.exists(file)) {
-            return;
-        }
-        try {
-            TicketsFile wrapper = objectMapper.readValue(file.toFile(), TicketsFile.class);
-            wrapper.tickets().forEach(ticket -> tickets.put(ticket.ticketNo(), ticket));
-            log.info("已加载 {} 条工单", tickets.size());
-        } catch (JacksonException e) {
-            log.warn("加载工单失败：{}", e.getMessage());
-        }
+    public TicketService(TicketRepository ticketRepository) {
+        this.ticketRepository = ticketRepository;
     }
 
     public Ticket create(String type, String orderNo, String summary, String phone, String sessionId, String note) {
         String now = OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-        String ticketNo = "TK" + LocalDate.now().format(DATE) + String.format("%04d", SEQ.incrementAndGet());
-        Ticket ticket = new Ticket(
-                ticketNo,
-                type == null ? "转人工" : type,
-                orderNo,
-                summary,
-                phone,
-                "已受理",
-                now,
-                sessionId,
-                note);
-        tickets.put(ticketNo, ticket);
-        persist();
-        log.info("创建工单 {} type={} order={}", ticketNo, type, orderNo);
-        return ticket;
+        String prefix = "TK" + LocalDate.now().format(DATE);
+
+        for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            Ticket ticket = new Ticket(
+                    prefix + String.format("%04d", nextSequence(prefix)),
+                    type == null ? "转人工" : type,
+                    orderNo,
+                    summary,
+                    phone,
+                    "已受理",
+                    now,
+                    sessionId,
+                    note);
+            try {
+                ticketRepository.insert(ticket);
+                log.info("创建工单 {} type={} order={}", ticket.ticketNo(), type, orderNo);
+                return ticket;
+            } catch (DuplicateKeyException e) {
+                log.warn("工单号 {} 已被占用，重试第 {} 次", ticket.ticketNo(), attempt + 1);
+            }
+        }
+        throw new IllegalStateException("工单号生成失败：连续 " + MAX_ATTEMPTS + " 次冲突");
     }
 
     public Optional<Ticket> find(String ticketNo) {
-        return ticketNo == null ? Optional.empty() : Optional.ofNullable(tickets.get(ticketNo.trim().toUpperCase()));
+        return ticketNo == null ? Optional.empty()
+                : ticketRepository.findByTicketNo(ticketNo.trim().toUpperCase());
     }
 
     public List<Ticket> list(String sessionId) {
-        List<Ticket> all = new ArrayList<>(tickets.values());
-        if (sessionId != null && !sessionId.isBlank()) {
-            all.removeIf(ticket -> !sessionId.equals(ticket.sessionId()));
+        return ticketRepository.find(sessionId);
+    }
+
+    private int nextSequence(String prefix) {
+        String max = ticketRepository.maxTicketNo(prefix);
+        if (max == null || max.length() <= prefix.length()) {
+            return 1;
         }
-        all.sort(Comparator.comparing(Ticket::createdAt).reversed());
-        return all;
-    }
-
-    private Path dataFile() {
-        return properties.dataPath().resolve("tickets.json");
-    }
-
-    private synchronized void persist() {
         try {
-            Path file = dataFile();
-            Files.createDirectories(file.getParent());
-            objectMapper.writerWithDefaultPrettyPrinter()
-                    .writeValue(file.toFile(), new TicketsFile(new ArrayList<>(tickets.values())));
-        } catch (IOException | JacksonException e) {
-            log.warn("工单落盘失败：{}", e.getMessage());
-        }
-    }
-
-    private record TicketsFile(List<Ticket> tickets) {
-        private TicketsFile {
-            tickets = tickets == null ? List.of() : tickets;
+            return Integer.parseInt(max.substring(prefix.length())) + 1;
+        } catch (NumberFormatException e) {
+            log.warn("工单号格式异常，从头开始计数：{}", max);
+            return 1;
         }
     }
 }

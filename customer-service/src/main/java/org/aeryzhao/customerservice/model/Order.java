@@ -4,7 +4,7 @@ import java.math.BigDecimal;
 import java.util.List;
 
 /**
- * 订单（演示数据，见 data/orders.json）。
+ * 订单（数据见 customer_service_order / customer_service_order_item 表）。
  *
  * @param orderNo     订单号
  * @param customerName 收件人

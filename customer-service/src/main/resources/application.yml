@@ -56,9 +56,9 @@ logging:
     org.aeryzhao.customerservice: INFO
 
 customer-service:
-  # 数据目录：knowledge/ 放抓取到的知识文档，
-  # orders.json / logistics.json 是模拟业务数据，tickets.json 是运行期产生的工单。
-  # 知识向量独立存于 Docker PostgreSQL/pgvector，不再使用本地 JSON 向量缓存。
+  # 知识文档、订单、物流、工单全部存 PostgreSQL，运行期不再读写本地数据文件。
+  # data-dir 只在一件事上有用：数据库为空时，LegacyFileSeeder 会从这里一次性导入
+  # knowledge/*.md、orders.json、logistics.json、tickets.json 作为种子数据；导入后可删。
   # 相对路径会由 DataDirectoryResolver 定位：优先模块目录（customer-service/data），
   # 其次当前工作目录，其次工作目录下的 customer-service/data；启动日志会打印最终解析结果。
   # 也可以配置绝对路径强制指定。

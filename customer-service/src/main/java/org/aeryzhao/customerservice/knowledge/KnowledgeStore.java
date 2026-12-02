@@ -16,7 +16,10 @@ import java.util.stream.Stream;
 /**
  * 读取 {@code data/knowledge/*.md}：解析 front matter + 正文。
  *
- * <p>front matter 由抓取器写入，形如：</p>
+ * <p>运行期知识库以数据库为准，本类只在数据库为空时被 {@code LegacyFileSeeder}
+ * 用来导入历史文件，导入完成后 data/knowledge 可以删除。</p>
+ *
+ * <p>front matter 形如：</p>
  * <pre>
  * ---
  * id: jd-tuihuanzhengce

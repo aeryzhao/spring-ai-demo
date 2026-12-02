@@ -1,5 +1,5 @@
 {
-  "_comment": "智能客服知识库抓取源。全部为公开可访问的帮助中心/政策页面，抓取后落地为 data/knowledge/*.md。jd-flow、jd-youju 两页正文是图片流程图，已从清单移除。",
+  "_comment": "智能客服知识库抓取源。全部为公开可访问的帮助中心/政策页面，抓取后写入 customer_service_document 表。jd-flow、jd-youju 两页正文是图片流程图，已从清单移除。",
   "extractors": {
     "JD_HELP": "京东帮助中心移动版（服务端直出 HTML）：正文容器 div.help-box，标题 h3.help-tit01",
     "GOV_POLICY": "中国政府网政策文件：正文容器 #UCAP-CONTENT"

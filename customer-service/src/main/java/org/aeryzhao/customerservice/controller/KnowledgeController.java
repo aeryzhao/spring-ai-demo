@@ -36,7 +36,7 @@ public class KnowledgeController {
         this.indexService = indexService;
     }
 
-    @Operation(summary = "知识文档清单", description = "列出 data/knowledge 下所有已抓取文档（不含正文）")
+    @Operation(summary = "知识文档清单", description = "列出知识文档表 customer_service_document 中的文档（不含正文）")
     @GetMapping("/documents")
     public List<KnowledgeDocView> documents() {
         return indexService.documents().stream()
@@ -59,7 +59,7 @@ public class KnowledgeController {
 
     @Operation(summary = "重新抓取并重建索引",
             description = """
-                    按 `crawl/sources.json` 重新抓取网页并落盘，随后重建向量索引。\
+                    按 `crawl/sources.json` 重新抓取网页写入数据库，随后重建向量索引。\
                     `force=false` 时只补齐本地缺失的文档。抓取为阻塞操作，通常需要 20-60 秒。
                     """)
     @PostMapping("/crawl")
@@ -78,7 +78,7 @@ public class KnowledgeController {
         return response;
     }
 
-    @Operation(summary = "重建索引", description = "不重新抓取，仅按当前 data/knowledge 内容重建向量索引")
+    @Operation(summary = "重建索引", description = "不重新抓取，仅按数据库中的知识文档重建向量索引")
     @PostMapping("/reindex")
     public Map<String, Object> reindex() {
         indexService.rebuild(true);

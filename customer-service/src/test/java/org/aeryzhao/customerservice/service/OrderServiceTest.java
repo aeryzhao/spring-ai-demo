@@ -1,21 +1,22 @@
 package org.aeryzhao.customerservice.service;
 
-import org.aeryzhao.customerservice.config.CustomerServiceProperties;
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.json.JsonMapper;
 import org.aeryzhao.customerservice.model.Order;
+import org.aeryzhao.customerservice.model.OrderItem;
 import org.aeryzhao.customerservice.model.Shipment;
+import org.aeryzhao.customerservice.model.TrackingEvent;
+import org.aeryzhao.customerservice.support.InMemoryOrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 用仓库里的模拟数据（data/orders.json、data/logistics.json）验证查询逻辑，不依赖 Spring 上下文。
+ * 订单查询逻辑：用内存仓储验证，不依赖数据库与本地数据文件。
  */
 class OrderServiceTest {
 
@@ -23,15 +24,32 @@ class OrderServiceTest {
 
     @BeforeEach
     void setUp() {
-        CustomerServiceProperties properties = new CustomerServiceProperties("./data", 4, 600, 100, 20, null);
-        orderService = new OrderService(properties, JsonMapper.builder().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build());
-        orderService.load();
+        InMemoryOrderRepository repository = new InMemoryOrderRepository()
+                .add(new Order("JD202610120001", "张伟", "13800001111",
+                        List.of(new OrderItem("100012043978", "Apple iPhone 17 128GB 黑色", "手机通讯",
+                                new BigDecimal("5999.00"), 1)),
+                        new BigDecimal("5999.00"), "已送达", "在线支付-微信", "电子普通发票",
+                        "2026-10-12T10:21:00+08:00", "2026-10-23T15:40:00+08:00", "JDVA00012345678"))
+                .add(new Order("JD202610090002", "张伟", "13800001111",
+                        List.of(new OrderItem("100009876543", "米家空气净化器 5 Pro", "家用电器",
+                                new BigDecimal("1299.00"), 1)),
+                        new BigDecimal("1498.00"), "已送达", "在线支付-支付宝", "电子普通发票",
+                        "2026-10-09T09:12:00+08:00", "2026-10-19T11:02:00+08:00", "JDVA00012340002"))
+                .add(new Order("JD202610250005", "李娜", "13911112222",
+                        List.of(new OrderItem("100007654321", "三体全集", "图书",
+                                new BigDecimal("99.00"), 1)),
+                        new BigDecimal("99.00"), "待发货", "在线支付-微信", "不开发票",
+                        "2026-10-25T18:00:00+08:00", null, null))
+                .addShipment(new Shipment("JDVA00012345678", "京东物流", "已签收",
+                        List.of(new TrackingEvent("2026-10-23T15:40:00+08:00", "北京朝阳望京营业部",
+                                "已签收，签收人：本人"))));
+        orderService = new OrderService(repository);
     }
 
     @Test
-    @DisplayName("加载模拟订单与物流数据")
-    void loadsMockData() {
-        assertThat(orderService.all()).hasSizeGreaterThanOrEqualTo(8);
+    @DisplayName("全量订单可用于接口展示")
+    void listsAllOrders() {
+        assertThat(orderService.all()).hasSize(3);
     }
 
     @Test
@@ -63,6 +81,15 @@ class OrderServiceTest {
         assertThat(shipment).isPresent();
         assertThat(shipment.get().events()).isNotEmpty();
         assertThat(shipment.get().company()).isEqualTo("京东物流");
+    }
+
+    @Test
+    @DisplayName("无运单的订单返回空物流")
+    void returnsEmptyShipmentWhenAbsent() {
+        Order order = orderService.find("JD202610250005").orElseThrow();
+
+        assertThat(orderService.shipmentOf(order)).isEmpty();
+        assertThat(orderService.shipmentOf(null)).isEmpty();
     }
 
     @Test

@@ -2,6 +2,8 @@ package org.aeryzhao.customerservice.crawl;
 
 import lombok.extern.slf4j.Slf4j;
 import org.aeryzhao.customerservice.config.CustomerServiceProperties;
+import org.aeryzhao.customerservice.knowledge.KnowledgeDocument;
+import org.aeryzhao.customerservice.repository.DocumentRepository;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -25,8 +27,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -41,11 +41,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 把公开网页抓成本地知识库：{@code data/knowledge/<slug>.md}。
+ * 把公开网页抓进知识库表 {@code customer_service_document}。
  *
  * <p>抓取目标都是服务端直出 HTML 的公开帮助中心/政策页面，无需浏览器渲染。抓取链路：
  * {@link HttpClient} 取原始 HTML（对证书链不在 JDK 信任库中的站点可放宽 TLS 校验）→ Jsoup 解析 →
- * 抽取正文容器并转成 Markdown → 写入「YAML front matter + 正文」的 .md 文件。</p>
+ * 抽取正文容器并转成 Markdown → 按 slug upsert 进数据库，全程不落本地文件。</p>
  */
 @Slf4j
 @Component
@@ -69,11 +69,15 @@ public class KnowledgeCrawler {
 
     private final CustomerServiceProperties properties;
     private final ObjectMapper objectMapper;
+    private final DocumentRepository documentRepository;
     private final HttpClient httpClient;
 
-    public KnowledgeCrawler(CustomerServiceProperties properties, ObjectMapper objectMapper) {
+    public KnowledgeCrawler(CustomerServiceProperties properties,
+                            ObjectMapper objectMapper,
+                            DocumentRepository documentRepository) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.documentRepository = documentRepository;
         this.httpClient = buildHttpClient(properties.crawl());
     }
 
@@ -91,35 +95,34 @@ public class KnowledgeCrawler {
     /**
      * 全量抓取。
      *
-     * @param force true 表示覆盖本地已有文件，false 表示已存在就跳过（增量）
+     * @param force true 表示覆盖库中同 slug 的文档，false 表示已存在就跳过（增量）
      */
     public List<CrawlResult> crawlAll(boolean force) {
         List<CrawlSource> sources = sources();
         List<CrawlResult> results = new ArrayList<>(sources.size());
-        Path knowledgeDir = properties.knowledgePath();
-
-        try {
-            Files.createDirectories(knowledgeDir);
-        } catch (IOException e) {
-            throw new IllegalStateException("创建知识库目录失败: " + knowledgeDir, e);
-        }
 
         for (CrawlSource source : sources) {
-            Path target = knowledgeDir.resolve(source.slug() + ".md");
-            if (Files.exists(target) && !force) {
-                results.add(new CrawlResult(source.slug(), readTitle(target), true, true, 0, "本地已存在，跳过"));
-                continue;
+            if (!force) {
+                var existing = documentRepository.findById(source.slug());
+                if (existing.isPresent()) {
+                    results.add(new CrawlResult(source.slug(), existing.get().title(), true, true, 0,
+                            "库中已存在，跳过"));
+                    continue;
+                }
             }
             try {
                 Page page = fetch(source);
                 if (page.lines().isEmpty()) {
-                    results.add(new CrawlResult(source.slug(), page.title(), false, false, 0, "正文为空，可能页面结构变化"));
+                    results.add(new CrawlResult(source.slug(), page.title(), false, false, 0,
+                            "正文为空，可能页面结构变化"));
                     continue;
                 }
-                String markdown = renderMarkdown(source, page);
-                Files.writeString(target, markdown, StandardCharsets.UTF_8);
-                results.add(new CrawlResult(source.slug(), page.title(), true, false, markdown.length(), null));
-                log.info("抓取完成 {} -> {} ({} 字)", source.url(), target.getFileName(), markdown.length());
+                KnowledgeDocument document = toDocument(source, page);
+                documentRepository.upsert(List.of(document));
+                results.add(new CrawlResult(source.slug(), page.title(), true, false,
+                        document.content().length(), null));
+                log.info("抓取完成 {} -> {} ({} 字)", source.url(), source.slug(),
+                        document.content().length());
             } catch (Exception e) {
                 log.warn("抓取失败 {}: {}", source.url(), e.getMessage());
                 results.add(new CrawlResult(source.slug(), null, false, false, 0, e.getMessage()));
@@ -382,46 +385,20 @@ public class KnowledgeCrawler {
         return text.replaceAll("[\\s？?！!。.、，,：:；;]+$", "");
     }
 
-    private String renderMarkdown(CrawlSource source, Page page) {
+    /** 把抓取结果组装成知识文档：正文用 Markdown，标题/分类/来源各存一列。 */
+    private KnowledgeDocument toDocument(CrawlSource source, Page page) {
         String fetchedAt = OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-        StringBuilder sb = new StringBuilder(4096);
-        sb.append("---\n");
-        sb.append("id: ").append(source.slug()).append('\n');
-        sb.append("title: ").append(quote(page.title())).append('\n');
-        sb.append("category: ").append(quote(source.category())).append('\n');
-        sb.append("source: ").append(source.url()).append('\n');
-        sb.append("fetchedAt: ").append(fetchedAt).append('\n');
-        sb.append("---\n\n");
-        sb.append("# ").append(page.title()).append("\n\n");
+        StringBuilder content = new StringBuilder(4096);
+        content.append("# ").append(page.title()).append("\n\n");
         for (String line : page.lines()) {
-            sb.append(line).append('\n');
+            content.append(line).append('\n');
             if (line.startsWith("- ") || line.startsWith("### ")) {
                 continue;
             }
-            sb.append('\n');
+            content.append('\n');
         }
-        return sb.toString();
-    }
-
-    private String quote(String value) {
-        String safe = value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"");
-        return "\"" + safe + "\"";
-    }
-
-    private String readTitle(Path file) {
-        try {
-            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-                if (line.startsWith("title:")) {
-                    return line.substring("title:".length()).trim().replaceAll("^\"|\"$", "");
-                }
-                if (line.startsWith("# ")) {
-                    return line.substring(2).trim();
-                }
-            }
-        } catch (IOException e) {
-            log.debug("读取标题失败 {}: {}", file, e.getMessage());
-        }
-        return file.getFileName().toString();
+        return new KnowledgeDocument(source.slug(), page.title(), source.category(), source.url(),
+                fetchedAt, content.toString().trim(), source.slug() + ".md");
     }
 
     private void sleep(long millis) {

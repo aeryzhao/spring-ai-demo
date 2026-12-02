@@ -1,7 +1,7 @@
 package org.aeryzhao.customerservice.model;
 
 /**
- * 客服工单（退款申请 / 投诉 / 转人工），运行期产生，落盘到 data/tickets.json。
+ * 客服工单（退款申请 / 投诉 / 转人工），运行期产生，存于 customer_service_ticket 表。
  *
  * @param ticketNo   工单号
  * @param type       工单类型：退款退货 / 换货 / 投诉 / 转人工

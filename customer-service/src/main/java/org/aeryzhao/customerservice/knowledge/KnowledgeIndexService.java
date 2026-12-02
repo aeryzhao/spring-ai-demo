@@ -2,6 +2,7 @@ package org.aeryzhao.customerservice.knowledge;
 
 import lombok.extern.slf4j.Slf4j;
 import org.aeryzhao.customerservice.config.CustomerServiceProperties;
+import org.aeryzhao.customerservice.repository.DocumentRepository;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.vectorstore.SearchRequest;
@@ -30,6 +31,8 @@ import java.util.UUID;
 
 /**
  * 知识库索引与检索。
+ *
+ * <p>文档来源是数据库表 {@code customer_service_document}，不再读 data/knowledge 下的文件。</p>
  *
  * <p>两种检索模式：</p>
  * <ul>
@@ -64,7 +67,7 @@ public class KnowledgeIndexService {
     }
 
     private final CustomerServiceProperties properties;
-    private final KnowledgeStore knowledgeStore;
+    private final DocumentRepository documentRepository;
     private final EmbeddingModel embeddingModel;
     private final VectorStore vectorStore;
     private final JdbcTemplate jdbcTemplate;
@@ -75,14 +78,14 @@ public class KnowledgeIndexService {
     private volatile String lastError;
 
     public KnowledgeIndexService(CustomerServiceProperties properties,
-                                 KnowledgeStore knowledgeStore,
+                                 DocumentRepository documentRepository,
                                  EmbeddingModel embeddingModel,
                                  VectorStore vectorStore,
                                  JdbcTemplate jdbcTemplate,
                                  @Value("${spring.ai.vectorstore.pgvector.table-name:vector_store}") String vectorTableName,
                                  @Value("${spring.ai.ollama.embedding.model}") String embeddingModelName) {
         this.properties = properties;
-        this.knowledgeStore = knowledgeStore;
+        this.documentRepository = documentRepository;
         this.embeddingModel = embeddingModel;
         this.vectorStore = vectorStore;
         this.jdbcTemplate = jdbcTemplate;
@@ -107,10 +110,10 @@ public class KnowledgeIndexService {
 
     public synchronized IndexState rebuild(boolean force) {
         long start = System.currentTimeMillis();
-        List<KnowledgeDocument> documents = knowledgeStore.loadAll();
+        List<KnowledgeDocument> documents = documentRepository.loadAll();
         if (documents.isEmpty()) {
             state = IndexState.empty();
-            log.warn("知识库为空，请先抓取数据（data/knowledge 下没有任何 .md）");
+            log.warn("知识库为空：customer_service_document 表没有数据，请先执行抓取（crawl profile 或 POST /api/knowledge/crawl）");
             return state;
         }
 
@@ -372,7 +375,7 @@ public class KnowledgeIndexService {
 
     /** 知识库概览，供前端展示与排查用。 */
     public List<KnowledgeDocument> documents() {
-        return knowledgeStore.loadAll();
+        return documentRepository.loadAll();
     }
 
     public Map<String, Object> stats() {
@@ -383,7 +386,7 @@ public class KnowledgeIndexService {
         stats.put("chunks", current.chunks().size());
         stats.put("builtAt", current.builtAt().toString());
         stats.put("dataDir", properties.dataPath().toString());
-        stats.put("knowledgeDir", properties.knowledgePath().toString());
+        stats.put("documentTable", "customer_service_document");
         stats.put("vectorStore", "PostgreSQL/pgvector");
         stats.put("vectorTable", vectorTableName);
         if (lastError != null) {

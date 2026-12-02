@@ -3,8 +3,8 @@
 一个可以真正跑起来的电商智能客服 Demo：**数据自己从公开网页抓**，落到本地知识库，
 再通过「RAG 检索 + 大模型 + 业务工具调用 + 多轮记忆」回答用户的订单、物流、售后问题。
 
-- 知识库内容：从京东帮助中心（公开页面）与中国政府网抓取的 25 篇客服/政策文档（约 12 万字 → 48 个检索片段）
-- 业务数据：本地模拟的订单 / 物流（`data/orders.json`、`data/logistics.json`），由工具实时查询，模型无法编造
+- 知识库内容：从京东帮助中心（公开页面）与中国政府网抓取的 25 篇客服/政策文档（48 个检索片段），存 PostgreSQL
+- 业务数据：订单 / 物流 / 工单全部存 PostgreSQL，由工具实时查询，模型无法编造
 - 交互：浏览器聊天页（`/`）+ 同步接口 + SSE 流式接口
 
 ---
@@ -13,7 +13,7 @@
 
 | 能力 | 实现位置 | 说明 |
 | --- | --- | --- |
-| 网页抓取入库 | [`KnowledgeCrawler`](src/main/java/org/aeryzhao/customerservice/crawl/KnowledgeCrawler.java:1) | Jsoup 抽取正文 → Markdown（带 front matter）落盘 `data/knowledge/*.md` |
+| 网页抓取入库 | [`KnowledgeCrawler`](src/main/java/org/aeryzhao/customerservice/crawl/KnowledgeCrawler.java:1) | Jsoup 抽取正文 → Markdown，按 slug 直接 upsert 进 `customer_service_document` 表 |
 | 知识切块 | [`DocumentChunker`](src/main/java/org/aeryzhao/customerservice/knowledge/DocumentChunker.java:1) | 按段落装箱，块间保留重叠，避免答案被切断 |
 | 向量检索 | [`KnowledgeIndexService`](src/main/java/org/aeryzhao/customerservice/knowledge/KnowledgeIndexService.java:1) | Docker PostgreSQL + pgvector + Ollama `qwen3-embedding`，向量持久化到数据库 |
 | 检索降级 | 同上 | Ollama 或向量数据库不可用时自动切到中文二元组关键词检索，功能不中断 |
@@ -35,7 +35,9 @@
   发票、售后服务（自营/第三方/退换货政策）、常见问题、京豆/优惠券/会员、账户注销
 - **中国政府网**（1 篇）：《网络购买商品七日无理由退货暂行办法》原文 —— 用于给「政策类回答」提供权威依据
 
-落地格式（可直接 `cat` 阅读，也方便人工校对）：
+抓到的文档直接写入 `customer_service_document` 表，字段拆开存（标题、分类、来源、抓取时间、正文），
+正文是 Markdown，可直接在 SQL 客户端里查看校对。仓库里 `data/knowledge/*.md` 是早期抓取结果，
+仅作种子导入使用，格式如下：
 
 ```markdown
 ---
@@ -55,14 +57,30 @@ fetchedAt: 2026-10-25T17:05:10.614515+08:00
 
 ```bash
 cd customer-service
-# 增量抓取：本地已有的文档跳过
+# 增量抓取：库中已有的文档跳过
 mvn -pl customer-service -am spring-boot:run -Dspring-boot.run.profiles=crawl
 # 全量覆盖
 java -jar target/customer-service-0.0.1-SNAPSHOT.jar --spring.profiles.active=crawl --force
 ```
 
 也可以服务起来后调 `POST /api/knowledge/crawl?force=true`（会顺带重建索引）。
-抓取有 800ms 间隔限速，25 篇约 20 秒。
+抓取有 800ms 间隔限速，25 篇约 20 秒。抓到的正文直接写进 `customer_service_document`，不落本地文件。
+
+### 2.1.1 数据库结构
+
+启动时 [`SchemaInitializer`](src/main/java/org/aeryzhao/customerservice/db/SchemaInitializer.java:1) 自动建表（全部 `IF NOT EXISTS`）：
+
+| 表 | 内容 |
+| --- | --- |
+| `customer_service_document` | 知识文档：id / 标题 / 分类 / 来源 / 抓取时间 / 正文 / 内容哈希 |
+| `customer_service_knowledge` | 知识片段与向量（pgvector，由 Spring AI 维护） |
+| `customer_service_index_state` | 索引指纹，判断是否需要重建向量 |
+| `customer_service_order` / `..._order_item` | 订单主表与商品明细 |
+| `customer_service_shipment` / `..._tracking_event` | 运单与物流轨迹 |
+| `customer_service_ticket` | 售后 / 转人工工单 |
+
+**data 目录只在一种情况下被读**：对应表为空时，`LegacyFileSeeder` 把 `data/` 下的历史文件一次性导入数据库。
+导入完成后数据库就是唯一数据源，`data/` 可以整个删掉。
 
 ### 2.2 抓取实现里的几个坑（已处理，供参考）
 
@@ -95,9 +113,9 @@ CustomerServiceAgent.prepare()
 ChatClient
    ├── MessageChatMemoryAdvisor（按 sessionId 带上下文）
    └── CustomerServiceTools（模型自主决定是否调用）
-          ├── OrderService       订单 / 物流（本地模拟数据）
+          ├── OrderService       订单 / 物流（PostgreSQL 表）
           ├── AfterSalePolicyService  售后资格判定（抓到的政策 → 规则）
-          └── TicketService      售后单 / 转人工工单（落盘 data/tickets.json）
+          └── TicketService      售后单 / 转人工工单（PostgreSQL 表）
    ▼
 回答（带 [1] 角标）+ sources + toolCalls
 ```
@@ -152,9 +170,16 @@ ChatClient
    # 或在 IDE 里直接运行 CustomerServiceApplication
    ```
 
-   首次启动会在后台建索引（25 篇 → 48 片段），日志出现
-   `知识库索引完成：25 篇文档 / 48 个片段，模式 VECTOR` 即可。
-   数据库会保存知识内容、切块参数及 Embedding 模型的指纹；未变化时重启直接复用索引，不重复生成向量。
+   首次启动会自动建表，并在表为空时把仓库里的 `data/` 种子数据导入数据库，日志类似：
+
+   ```
+   业务表已就绪：文档 / 订单 / 订单明细 / 运单 / 物流轨迹 / 工单
+   已从本地种子文件导入：知识 25 篇、订单 8 个、运单 7 条、工单 2 张
+   知识库索引完成：25 篇文档 / 48 个片段，模式 VECTOR
+   ```
+
+   之后启动只会看到 `pgvector 索引已是最新`（十几毫秒），不会重复导入、也不会重复生成向量。
+   数据库会保存知识内容、切块参数及 Embedding 模型的指纹，任一变化才重建索引。
 
 5. **打开聊天页**：<http://localhost:8098/> ，或调试接口：<http://localhost:8098/swagger-ui/index.html>
 
@@ -162,11 +187,12 @@ ChatClient
    点任意条目即发起真实调用，右侧显示状态码/耗时/格式化后的响应；面板里还会直接列出
    知识文档、订单（可一键查物流与售后资格）、工单，方便对照聊天回答验证后端数据。
 
-> 仓库里已经带了抓好的 `data/knowledge/*.md`，所以**不联网也能演示**（抓取只是为了可复现）。
+> 仓库里带了抓好的知识文档与模拟业务数据，首次启动会自动导入数据库，所以**不联网也能演示**（抓取只是为了可复现）。
 
-### 4.1 数据目录怎么定位
+### 4.1 数据目录（只用于种子导入）
 
-`customer-service.data-dir` 默认 `./data`。为了避免「从仓库根启动（IDE 默认工作目录）时读到 `<repo>/data` 而不是模块自己的
+`customer-service.data-dir` 默认 `./data`，**只在数据库为空时**被种子导入读取一次。
+为了避免「从仓库根启动（IDE 默认工作目录）时读到 `<repo>/data` 而不是模块自己的
 `customer-service/data`」，相对路径会按下面顺序自动定位（见 [`DataDirectoryResolver`](src/main/java/org/aeryzhao/customerservice/config/DataDirectoryResolver.java:1)）：
 
 1. 当前工作目录下的 `data-dir`
@@ -179,7 +205,7 @@ ChatClient
 o.a.c.config.DataDirectoryResolver : 数据目录：/Users/xxx/spring-ai-demo/customer-service/data（工作目录：/Users/xxx/spring-ai-demo）
 ```
 
-`GET /api/knowledge/stats` 也会返回 `dataDir` / `knowledgeDir` / `vectorTable` 等路径与索引信息，排查配置问题看这里最快。
+`GET /api/knowledge/stats` 也会返回 `dataDir` / `documentTable` / `vectorTable` 等路径与索引信息，排查配置问题看这里最快。
 
 ---
 
@@ -226,7 +252,7 @@ curl -s -X POST http://localhost:8098/api/chat \
 
 ## 6. 演示脚本（建议按顺序问）
 
-模拟数据里准备了覆盖各种分支的订单（见 `data/orders.json`）：
+模拟数据里准备了覆盖各种分支的订单（`customer_service_order` 表）：
 
 | 订单号 | 场景 | 预期表现 |
 | --- | --- | --- |
@@ -271,6 +297,19 @@ curl -s -X POST http://localhost:8098/api/chat \
 `GET /api/knowledge/stats` 会显示当前模式；发生降级时 `lastError` 给出原因。
 当前 `qwen3-embedding` 输出 4096 维，超过 pgvector HNSW 的 2000 维上限，因此使用 `NONE` 精确检索；现有 48 个片段无需近似索引。
 
+### 7.3.1 为什么把业务数据也搬进数据库
+
+原先知识文档是 `data/knowledge/*.md`、订单是 `orders.json`、工单是 `tickets.json`，存在三个问题：
+进程重启后内存状态丢失、并发写入互相覆盖、多实例部署时各读各的副本。
+
+现在统一走 PostgreSQL：
+
+- 仓储接口（`DocumentRepository` / `OrderRepository` / `TicketRepository`）隔离存储细节，服务层与工具层不感知 SQL
+- 工单号由库内已有最大号推导，靠主键冲突重试处理并发，不再用进程内自增
+- 本地文件退化为一次性种子数据，数据库成为唯一真源
+
+真实项目里把 `OrderRepository` 的实现换成订单中心 / 物流网关调用即可，工具定义和提示词都不用改。
+
 ### 7.4 SSE 事件协议
 
 ```
@@ -293,11 +332,14 @@ prompt、工具 schema、售后规则都不需要改。
 mvn -pl customer-service test
 ```
 
-20 个用例，均不依赖网络、数据库与大模型：
+31 个用例，均不依赖网络、数据库与大模型（仓储用内存实现替身）：
 
 - `DocumentChunkerTest`：切块长度、重叠、空文本
+- `ChunkRecordTest`：切片 id 稳定性与元数据继承
 - `KnowledgeStoreTest`：front matter 解析与兜底
-- `OrderServiceTest`：用真实的 `data/*.json` 验证订单/物流查询
+- `LegacyFileSeederTest`：空库导入、重复启动不覆盖、缺文件不报错
+- `OrderServiceTest`：订单查询、手机号后四位、物流关联
+- `TicketServiceTest`：工单号递增、冲突重试、按会话过滤
 - `AfterSalePolicyServiceTest`：可退、超期、品类排除、未签收、已取消、订单不存在
 
 > 本机若因内网镜像缺少 surefire 依赖导致 `mvn test` 失败，可加 `-Dmaven-surefire-plugin.version=3.5.4`。
@@ -311,8 +353,8 @@ mvn -pl customer-service test
 | 启动告警「向量索引不可用，已降级为关键词检索」 | 先确认 `cd customer-service && docker compose up -d`，再检查 Ollama；恢复后调 `POST /api/knowledge/reindex` |
 | 数据库连接失败 | 检查容器 `docker compose ps`，默认 JDBC 地址为 `jdbc:postgresql://localhost:55432/customer_service` |
 | 更换 Embedding 模型后报错 | 新模型维度若不同，需要备份后重建向量表；不能只改模型名继续复用旧向量 |
-| `/api/knowledge/stats` 里 `documents=0` | `data/knowledge` 为空，先执行抓取 |
-| 启动告警「知识库目录不存在：…/spring-ai-demo/data/knowledge」 | 数据目录解析到了仓库根。已修复为自动定位模块目录；若仍出现，先看启动日志的「数据目录：」或 `GET /api/knowledge/stats` 的 `dataDir`，必要时用绝对路径配置 `customer-service.data-dir` |
+| `/api/knowledge/stats` 里 `documents=0` | `customer_service_document` 表为空，执行 `POST /api/knowledge/crawl?force=true` 抓取 |
+| 启动日志「数据目录：…」指向仓库根 | 只影响种子导入。数据目录自动定位模块目录；必要时用绝对路径配置 `customer-service.data-dir` |
 | 抓取报 `PKIX path building failed` | 目标站点证书链不在 JDK 信任库；把 `customer-service.crawl.lenient-tls` 设为 `true`（默认已开） |
 | 抓取某页「正文为空」 | 页面改版或正文是图片流程图；在 `sources.json` 里调整或删除该源 |
 | 回答里没有角标 | 该问题没命中知识库（如闲聊），模型应转人工；可调大 `customer-service.top-k` |

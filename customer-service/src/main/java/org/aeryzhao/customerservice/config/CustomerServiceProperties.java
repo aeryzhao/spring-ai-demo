@@ -38,7 +38,7 @@ public record CustomerServiceProperties(
         return Paths.get(dataDir).toAbsolutePath().normalize();
     }
 
-    /** 抓取落地目录：data/knowledge。 */
+    /** 历史知识文件目录：data/knowledge，仅供数据库为空时的一次性种子导入。 */
     public Path knowledgePath() {
         return dataPath().resolve("knowledge");
     }
